@@ -1,6 +1,6 @@
 // YAML Studio: the interface. build.js bundles this with CodeMirror 6, the yaml parser and Ajv into my-yaml-studio.html.
 import { EditorState, Compartment, EditorSelection, RangeSetBuilder, Text } from '@codemirror/state';
-import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, drawSelection, dropCursor, rectangularSelection, crosshairCursor, highlightWhitespace, ViewPlugin, Decoration } from '@codemirror/view';
+import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, highlightSpecialChars, drawSelection, dropCursor, rectangularSelection, crosshairCursor, highlightWhitespace, ViewPlugin, Decoration, layer, RectangleMarker, showPanel } from '@codemirror/view';
 import { defaultKeymap, history, historyKeymap, undo, redo, undoDepth, redoDepth, indentMore, indentLess, toggleComment, selectAll } from '@codemirror/commands';
 import { search, SearchQuery, setSearchQuery, getSearchQuery, findNext, findPrevious, replaceNext, replaceAll, openSearchPanel, closeSearchPanel, searchPanelOpen, highlightSelectionMatches, selectNextOccurrence } from '@codemirror/search';
 import { syntaxHighlighting, HighlightStyle, indentOnInput, bracketMatching, foldGutter, foldKeymap, indentUnit, syntaxTree, ensureSyntaxTree, foldAll, unfoldAll, foldable, foldEffect, unfoldEffect, foldedRanges } from '@codemirror/language';
@@ -54,7 +54,7 @@ const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
 /* ---------- state ---------- */
 const S = {
   tabs: [], active: null, seq: 1, sessionOk: true, results: null,
-  set: Object.assign({ theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light', wrap: false, whitespace: false, fontSize: 15, hints: true, version: '1.2', side: true, bottom: true, bottomTab: 'problems', sideW: 260, bottomH: 180 }, store.get(SETTINGS) || {})
+  set: Object.assign({ theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light', wrap: false, whitespace: false, fontSize: 15, hints: true, version: '1.2', side: true, bottom: true, bottomTab: 'problems', sideW: 260, bottomH: 180, ruler: true, showGuides: true, guides: null }, store.get(SETTINGS) || {})
 };
 let view = null;
 let findUI = null;
@@ -88,11 +88,12 @@ function dialog({ title, body, buttons, input, wide }) {
 const modalOpen = () => !!document.querySelector('.modal-back');
 
 /* ---------- editor set-up ---------- */
-const cWrap = new Compartment(), cSpace = new Compartment(), cIndent = new Compartment(), cDark = new Compartment();
+const cWrap = new Compartment(), cSpace = new Compartment(), cIndent = new Compartment(), cDark = new Compartment(), cRuler = new Compartment();
 const confWrap = () => (S.set.wrap ? EditorView.lineWrapping : []);
 const confSpace = () => (S.set.whitespace ? highlightWhitespace() : []);
 const confIndent = (tab) => [indentUnit.of(' '.repeat(tab.indent)), EditorState.tabSize.of(tab.indent)];
 const confDark = () => EditorView.darkTheme.of(S.set.theme === 'dark');
+const confRuler = () => (S.set.ruler ? showPanel.of(createRuler) : []);
 
 const theme = EditorView.theme({
   '&': { height: '100%', fontSize: 'var(--ed-size)', color: 'var(--text)', backgroundColor: 'var(--bg)' },
@@ -116,6 +117,7 @@ const theme = EditorView.theme({
   '.cm-selectionMatch': { backgroundColor: 'var(--selmatch)' },
   '.cm-matchingBracket, &.cm-focused .cm-matchingBracket': { backgroundColor: 'var(--selmatch)', outline: '1px solid var(--muted)' },
   '.cm-highlightSpace': { backgroundImage: 'radial-gradient(circle at 50% 55%, var(--muted) 12%, transparent 14%)', opacity: '0.7' },
+  '.ys-guide': { backgroundColor: 'var(--guide)' },
   '.ys-num': { color: 'var(--tok-num)' },
   '.ys-bool, .ys-null': { color: 'var(--tok-bool)' }
 });
@@ -153,6 +155,83 @@ const scalarColours = ViewPlugin.fromClass(class {
     return b.finish();
   }
 }, { decorations: (v) => v.decorations });
+
+/* ---------- ruler and vertical guides ----------
+   A guide sits at a column: the left edge of the character after that many characters. Until the guides are changed by hand
+   (S.set.guides is null) they follow the tab's indent size: one at each of the first six indent stops. */
+const MAX_GUIDES = 6, MAX_COL = 400;
+const guideCols = () => S.set.guides || [1, 2, 3, 4, 5, 6].map((n) => n * (S.active ? S.active.indent : 2));
+function geometry(v) {
+  const line = v.contentDOM.querySelector('.cm-line');
+  return { cw: v.defaultCharacterWidth, textLeft: v.contentDOM.getBoundingClientRect().left + (line ? parseFloat(getComputedStyle(line).paddingLeft) || 0 : 0) };
+}
+const guideLayer = layer({ above: false, class: 'ys-guides', update: () => true, markers(v) {
+  if (!S.set.showGuides) return [];
+  const g = geometry(v), sc = v.scrollDOM.getBoundingClientRect();
+  const top = v.contentDOM.getBoundingClientRect().top - (sc.top - v.scrollDOM.scrollTop);
+  return guideCols().map((c) => new RectangleMarker('ys-guide', g.textLeft + c * g.cw - (sc.left - v.scrollDOM.scrollLeft), top, 1, Math.max(v.contentHeight, v.scrollDOM.clientHeight)));
+} });
+let rulerUI = null;
+function redrawGuides() { if (!view) return; view.dispatch({}); if (rulerUI) rulerUI.sync(); updateTools(); }
+function createRuler(v) {
+  const track = h('div', { class: 'rtrack' }), cover = h('div', { class: 'rcover' }), nums = h('div', {}), marks = h('div', {});
+  track.append(nums, marks);
+  const dom = h('div', { class: 'ruler', title: 'Ruler: click to add a guide, drag a guide to move it, double-click or drag it away to remove it' }, track, cover);
+  let cwDrawn = 0, lastDown = { col: -1, at: 0 };
+  const sync = () => v.requestMeasure({ key: dom,
+    read: () => ({ ...geometry(v), left: dom.getBoundingClientRect().left, gutter: (v.scrollDOM.querySelector('.cm-gutters') || {}).offsetWidth || 0 }),
+    write: (g) => {
+      track.style.left = g.textLeft - g.left + 'px';
+      track.style.setProperty('--cw', g.cw + 'px');
+      cover.style.width = g.gutter + 'px';
+      if (cwDrawn !== g.cw) { cwDrawn = g.cw; nums.replaceChildren(...Array.from({ length: MAX_COL / 10 }, (_, i) => h('span', { class: 'rnum', style: 'left:' + (i + 1) * 10 * g.cw + 'px' }, String((i + 1) * 10)))); }
+      marks.replaceChildren(...(S.set.showGuides ? guideCols() : []).map((c, i) => h('div', { class: 'rguide', 'data-i': i, style: 'left:' + c * g.cw + 'px', title: 'Guide at column ' + c })));
+    } });
+  dom.addEventListener('pointerdown', (e) => {
+    if (e.button) return;
+    const g = geometry(v), box = dom.getBoundingClientRect();
+    const colAt = (x) => Math.max(1, Math.min(MAX_COL, Math.round((x - g.textLeft) / g.cw)));
+    const cols = guideCols().slice(), hit = e.target.closest('.rguide');
+    let i = hit ? +hit.dataset.i : -1, off = false, moved = false;
+    if (hit) {
+      // A second press on the same guide within a moment is a double-click: remove it. (The pointer is captured, so no dblclick event names the guide.)
+      const now = Date.now(), twice = lastDown.col === cols[i] && now - lastDown.at < 450;
+      lastDown = { col: cols[i], at: now };
+      if (twice) { lastDown.col = -1; e.preventDefault(); G.remove(cols[i]); return; }
+    }
+    if (i < 0) {
+      if (!S.set.showGuides) { S.set.showGuides = true; }
+      if (cols.length >= MAX_GUIDES) { toast('Six guides is the most; remove one first'); return; }
+      const c = colAt(e.clientX);
+      if (cols.includes(c)) return;
+      cols.push(c); i = cols.length - 1; moved = true;
+      S.set.guides = cols; redrawGuides();
+    }
+    e.preventDefault();
+    dom.setPointerCapture(e.pointerId);
+    const move = (ev) => { const c = colAt(ev.clientX); if (c !== cols[i]) moved = true; cols[i] = c; off = Math.abs(ev.clientY - (box.top + box.height / 2)) > 40; dom.classList.toggle('removing', off); if (moved) { S.set.guides = cols; redrawGuides(); } };
+    const up = () => {
+      dom.removeEventListener('pointermove', move); dom.removeEventListener('pointerup', up); dom.removeEventListener('pointercancel', up);
+      dom.classList.remove('removing');
+      if (off) { cols.splice(i, 1); moved = true; }
+      if (moved) { S.set.guides = [...new Set(cols)].sort((a, b) => a - b); saveSettings(); redrawGuides(); }
+    };
+    dom.addEventListener('pointermove', move); dom.addEventListener('pointerup', up); dom.addEventListener('pointercancel', up);
+  });
+  v.scrollDOM.addEventListener('scroll', sync);
+  const ui = { dom, top: true, sync, mount() { rulerUI = ui; sync(); }, update(u) { if (u.geometryChanged || u.viewportChanged) sync(); }, destroy() { v.scrollDOM.removeEventListener('scroll', sync); if (rulerUI === ui) rulerUI = null; } };
+  return ui;
+}
+const G = {
+  set(cols) { S.set.guides = cols && [...new Set(cols)].sort((a, b) => a - b); S.set.showGuides = true; saveSettings(); redrawGuides(); },
+  add(col) {
+    const cols = guideCols().slice();
+    if (cols.includes(col)) { toast('There is already a guide at column ' + col); return; }
+    if (cols.length >= MAX_GUIDES) { toast('Six guides is the most; remove one first'); return; }
+    G.set([...cols, col]); toast('Guide added at column ' + col);
+  },
+  remove(col) { G.set(guideCols().filter((c) => c !== col)); }
+};
 
 /* Tab moves to the next indent stop with spaces (YAML forbids tab indentation); with a selection it indents the lines. */
 function tabKey(v) {
@@ -218,6 +297,7 @@ function extensions(tab) {
     autocompletion({ override: [aliasComplete], icons: false }),
     yaml(), syntaxHighlighting(colours), scalarColours, theme,
     search({ top: true, createPanel: createFindPanel }),
+    cRuler.of(confRuler()), guideLayer,
     lintGutter(), yamlLinter,
     keymap.of([{ key: 'Enter', run: enterKey }, { key: 'Tab', run: tabKey, shift: indentLess }, { key: 'Mod-d', run: selectNextOccurrence, preventDefault: true }, ...closeBracketsKeymap, ...defaultKeymap, ...historyKeymap, ...foldKeymap, ...completionKeymap]),
     EditorView.domEventHandlers({ mousedown(e, v) {
@@ -241,7 +321,7 @@ function applySettings() {
   $('#problems').classList.toggle('on', S.set.bottomTab === 'problems');
   $('#results').classList.toggle('on', S.set.bottomTab === 'results');
   if (view && S.active) {
-    view.dispatch({ effects: [cWrap.reconfigure(confWrap()), cSpace.reconfigure(confSpace()), cIndent.reconfigure(confIndent(S.active)), cDark.reconfigure(confDark())] });
+    view.dispatch({ effects: [cWrap.reconfigure(confWrap()), cSpace.reconfigure(confSpace()), cIndent.reconfigure(confIndent(S.active)), cDark.reconfigure(confDark()), cRuler.reconfigure(confRuler())] });
     view.requestMeasure();
   }
   updateTools(); updateStatus(); saveSettings();
@@ -271,6 +351,7 @@ function activate(tab) {
   const top = tab.scroll;
   requestAnimationFrame(() => { view.scrollDOM.scrollTop = top; });
   renderTabs(); renderProblems(); renderOutline(); updateStatus(); updateTools(); countNow();
+  if (rulerUI) rulerUI.sync();
   view.focus(); queueSession();
 }
 function renderTabs() {
@@ -736,6 +817,12 @@ const C = {
   whitespace() { S.set.whitespace = !S.set.whitespace; applySettings(); },
   toggleSide() { S.set.side = !S.set.side; applySettings(); renderOutline(); },
   toggleBottom() { S.set.bottom = !S.set.bottom; applySettings(); },
+  ruler() { S.set.ruler = !S.set.ruler; applySettings(); },
+  guides() { S.set.showGuides = !S.set.showGuides; saveSettings(); redrawGuides(); },
+  addGuide() { const s = view.state, head = s.selection.main.head; const col = head - s.doc.lineAt(head).from; if (col < 1) toast('Put the cursor at the column for the guide first (not the start of a line)'); else G.add(col); },
+  removeGuide() { const s = view.state, head = s.selection.main.head; const col = head - s.doc.lineAt(head).from; if (guideCols().includes(col)) G.remove(col); else toast('No guide at the cursor column; double-click a guide on the ruler to remove it'); },
+  resetGuides() { G.set(null); toast('Guides follow the indent size again'); },
+  clearGuides() { G.set([]); },
   foldAll() { foldAll(view); }, unfoldAll() { unfoldAll(view); },
   zoom(d) { S.set.fontSize = d ? Math.max(9, Math.min(32, S.set.fontSize + d)) : 15; applySettings(); },
   theme(name) { S.set.theme = name || (S.set.theme === 'dark' ? 'light' : 'dark'); applySettings(); },
@@ -763,7 +850,7 @@ const C = {
   clearSchema() { S.active.schema = null; queueSession(); relint(); },
   hints() { S.set.hints = !S.set.hints; saveSettings(); relint(); },
   version(v) { S.set.version = v; saveSettings(); relint(); },
-  indent(n) { S.active.indent = n; applySettings(); queueSession(); },
+  indent(n) { S.active.indent = n; applySettings(); redrawGuides(); queueSession(); },
   async copyPath() {
     const a = S.active.analysis, at = a && a.doc === view.state.doc ? pathAt(a.docs, view.state.selection.main.head) : null;
     const p = at ? formatPath(at.path) : '';
@@ -798,6 +885,9 @@ const MENUS = [
     m('Go to line...', C.gotoLine, isMac ? 'Ctrl+G' : 'Mod+G'), m('Go to anchor', C.gotoAnchor, 'F12', 'anchor'), m('Next problem', C.nextProblem, 'F8')]],
   ['View', () => [m('Word wrap', C.wrap, 'Alt+Z', 'text-align-left', { checked: () => S.set.wrap }), m('Show whitespace', C.whitespace, null, 'paragraph', { checked: () => S.set.whitespace }),
     m('Outline', C.toggleSide, null, 'tree-structure', { checked: () => S.set.side }), m('Problems and results', C.toggleBottom, null, 'rows', { checked: () => S.set.bottom }), '-',
+    m('Ruler', C.ruler, null, 'ruler', { checked: () => S.set.ruler }), m('Vertical guides', C.guides, null, null, { checked: () => S.set.showGuides }),
+    m('Add guide at cursor column', C.addGuide, null, null, { disabled: () => guideCols().length >= MAX_GUIDES }), m('Remove guide at cursor column', C.removeGuide),
+    m('Reset guides to indent spacing', C.resetGuides, null, null, { disabled: () => !S.set.guides }), m('Remove all guides', C.clearGuides, null, null, { disabled: () => !guideCols().length }), '-',
     m('Fold all', C.foldAll, null, 'arrows-in-line-vertical'), m('Unfold all', C.unfoldAll, null, 'arrows-out-line-vertical'), ...[1, 2, 3, 4].map((n) => m('Fold to level ' + n, () => foldLevel(n))), '-',
     m('Zoom in', () => C.zoom(1), 'Alt+='), m('Zoom out', () => C.zoom(-1), 'Alt+-'), m('Reset zoom', () => C.zoom(0), 'Alt+0'), '-',
     m('Light theme', () => C.theme('light'), null, 'sun', { checked: () => S.set.theme === 'light' }), m('Dark theme', () => C.theme('dark'), null, 'moon', { checked: () => S.set.theme === 'dark' })]],
@@ -836,7 +926,7 @@ const TOOLS = [['new', 'file-plus', 'New', C.new, 'Alt+N'], ['open', 'folder-ope
   ['find', 'magnifying-glass', 'Find', C.find, 'Mod+F'], ['replace', 'swap', 'Find and replace', C.replace, 'Mod+Alt+F'], ['find-all', 'list-magnifying-glass', 'Find all', C.findAll], '|',
   ['fold-all', 'arrows-in-line-vertical', 'Fold all', C.foldAll], ['unfold-all', 'arrows-out-line-vertical', 'Unfold all', C.unfoldAll], ['comment', 'hash', 'Toggle comment', C.comment, 'Mod+/'], '|',
   ['validate', 'shield-check', 'Validate', C.validate, 'Alt+V'], ['format', 'magic-wand', 'Format document', C.format, 'Shift+Alt+F'], ['sort', 'sort-ascending', 'Sort keys', C.sortKeys], ['json', 'brackets-curly', 'Convert to JSON', C.toJSON], ['schema', 'list-checks', 'Load JSON Schema', C.loadSchema], '|',
-  ['wrap', 'text-align-left', 'Word wrap', C.wrap, 'Alt+Z'], ['whitespace', 'paragraph', 'Show whitespace', C.whitespace], ['outline', 'tree-structure', 'Outline', C.toggleSide], ['panel', 'rows', 'Problems and results', C.toggleBottom], ['theme', 'moon', 'Light or dark theme', () => C.theme()]];
+  ['wrap', 'text-align-left', 'Word wrap', C.wrap, 'Alt+Z'], ['whitespace', 'paragraph', 'Show whitespace', C.whitespace], ['ruler', 'ruler', 'Ruler and guides', C.ruler], ['outline', 'tree-structure', 'Outline', C.toggleSide], ['panel', 'rows', 'Problems and results', C.toggleBottom], ['theme', 'moon', 'Light or dark theme', () => C.theme()]];
 const tools = {};
 function buildToolbar() {
   $('#toolbar').append(...TOOLS.map((x) => {
@@ -848,7 +938,7 @@ function buildToolbar() {
 function updateTools() {
   if (!view || !tools.undo) return;
   tools.undo.disabled = !undoDepth(view.state); tools.redo.disabled = !redoDepth(view.state);
-  tools.wrap.classList.toggle('on', S.set.wrap); tools.whitespace.classList.toggle('on', S.set.whitespace);
+  tools.wrap.classList.toggle('on', S.set.wrap); tools.whitespace.classList.toggle('on', S.set.whitespace); tools.ruler.classList.toggle('on', S.set.ruler);
   tools.outline.classList.toggle('on', S.set.side); tools.panel.classList.toggle('on', S.set.bottom);
   tools.schema.classList.toggle('on', !!(S.active && S.active.schema));
   tools.theme.replaceChildren(icon(S.set.theme === 'dark' ? 'sun' : 'moon'));
@@ -906,6 +996,6 @@ async function start() {
   window.addEventListener('beforeunload', (e) => { saveSession(); if (!S.sessionOk && S.tabs.some(isDirty)) { e.preventDefault(); e.returnValue = ''; } });
   document.addEventListener('visibilitychange', () => { if (document.hidden) saveSession(); });
   if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => view.requestMeasure());
-  window.yamlStudio = { version: __VERSION__, get view() { return view; }, state: S, commands: C };
+  window.yamlStudio = { version: __VERSION__, get view() { return view; }, state: S, commands: C, guides: G };
 }
 start();

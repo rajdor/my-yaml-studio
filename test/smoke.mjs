@@ -153,44 +153,53 @@ await step('open a file, go to anchor, load a schema', async () => {
   await page.waitForSelector('.cm-lintRange-error');
   await shot('5-schema-error');
 });
-await step('ruler and vertical guides: defaults, add, move, remove, reset', async () => {
+await step('ruler and vertical guides: none at first, drag out of column 0, move, send back', async () => {
   const lefts = () => page.evaluate(() => { const v = yamlStudio.view, line = v.contentDOM.querySelector('.cm-line'); const x0 = line.getBoundingClientRect().left + parseFloat(getComputedStyle(line).paddingLeft);
     return [...document.querySelectorAll('.ys-guide')].map((e) => Math.round((e.getBoundingClientRect().left - x0) / v.defaultCharacterWidth * 100) / 100).sort((a, b) => a - b); });
   const handles = () => page.evaluate(() => { const v = yamlStudio.view, line = v.contentDOM.querySelector('.cm-line'); const x0 = line.getBoundingClientRect().left + parseFloat(getComputedStyle(line).paddingLeft);
     return [...document.querySelectorAll('.rguide')].map((e) => { const r = e.getBoundingClientRect(); return Math.round((r.left + r.width / 2 - 0.5 - x0) / v.defaultCharacterWidth * 100) / 100; }); });
   const xOf = (col) => page.evaluate((col) => { const v = yamlStudio.view, line = v.contentDOM.querySelector('.cm-line'); return line.getBoundingClientRect().left + parseFloat(getComputedStyle(line).paddingLeft) + col * v.defaultCharacterWidth; }, col);
   const y = await page.$eval('.ruler', (e) => { const r = e.getBoundingClientRect(); return r.top + r.height / 2; });
+  const drag = async (from, to, dy = 0) => { await page.mouse.move(await xOf(from), y); await page.mouse.down(); await page.mouse.move(await xOf((from + to) / 2), y + dy / 2, { steps: 3 }); await page.mouse.move(await xOf(to), y + dy, { steps: 3 }); await page.mouse.up(); await wait(150); };
   await wait(150);
-  assert.ok(await page.$('.ruler'));
-  assert.deepEqual(await lefts(), [4, 8, 12, 16, 20, 24]);          // service.yml indents with 4 spaces
-  assert.deepEqual(await handles(), [4, 8, 12, 16, 20, 24]);
+  assert.ok(await page.$('.ruler')); assert.ok(await page.$('.rdock'));
+  assert.deepEqual(await lefts(), []);                               // no guides to start with
   assert.match(await text('.rnum'), /^10$/);
-  await cmd('indent', 2); await wait(150);
-  assert.deepEqual(await lefts(), [2, 4, 6, 8, 10, 12]);
-  await page.mouse.click(await xOf(40), y); await wait(150);         // a seventh guide is refused
-  assert.equal((await lefts()).length, 6);
-  await page.mouse.move(await xOf(12), y); await page.mouse.down(); await page.mouse.move(await xOf(30), y, { steps: 4 }); await page.mouse.move(await xOf(80), y, { steps: 4 }); await page.mouse.up(); await wait(150);
-  assert.deepEqual(await lefts(), [2, 4, 6, 8, 10, 80]);
-  await page.mouse.move(await xOf(10), y); await page.mouse.down(); await page.mouse.move(await xOf(10), y + 120, { steps: 4 }); await page.mouse.up(); await wait(150);
-  assert.deepEqual(await lefts(), [2, 4, 6, 8, 80]);                  // dragged off the ruler
-  await page.mouse.click(await xOf(8), y); await page.mouse.click(await xOf(8), y); await wait(150);
-  assert.deepEqual(await lefts(), [2, 4, 6, 80]);                     // double-click
-  await page.mouse.click(await xOf(50), y); await wait(150);
-  assert.deepEqual(await lefts(), [2, 4, 6, 50, 80]);                 // click adds
+  await page.mouse.click(await xOf(40), y); await wait(150);         // a click on the ruler adds nothing
+  assert.deepEqual(await lefts(), []);
+  await drag(0, 4);                                                  // out of the handle at column 0
+  assert.deepEqual(await lefts(), [4]); assert.deepEqual(await handles(), [4]);
+  await drag(0, 30); await drag(0, 8);
+  assert.deepEqual(await lefts(), [4, 8, 30]);
+  await drag(30, 80);                                                // move
+  assert.deepEqual(await lefts(), [4, 8, 80]);
+  await drag(8, 0);                                                  // back to column 0
+  assert.deepEqual(await lefts(), [4, 80]);
+  await drag(80, 80, 120);                                           // off the ruler
+  assert.deepEqual(await lefts(), [4]);
+  await page.mouse.click(await xOf(4), y); await page.mouse.click(await xOf(4), y); await wait(150);
+  assert.deepEqual(await lefts(), []);                               // double-click
   await page.evaluate(() => { const v = yamlStudio.view; v.dispatch({ selection: { anchor: 9 } }); });
   await cmd('addGuide'); await wait(150);
-  assert.deepEqual(await lefts(), [2, 4, 6, 9, 50, 80]);
-  await shot('7-ruler-guides');
+  assert.deepEqual(await lefts(), [9]);
+  await cmd('indentGuides'); await wait(150);
+  assert.deepEqual(await lefts(), [4, 8, 12, 16, 20, 24]);            // service.yml indents with 4 spaces
+  assert.ok(await page.$('.rdock.full'));
+  await drag(0, 50);                                                 // a seventh is refused
+  assert.deepEqual(await lefts(), [4, 8, 12, 16, 20, 24]);
   await cmd('guides'); await wait(150);
   assert.equal((await lefts()).length, 0);
-  await cmd('guides'); await cmd('clearGuides'); await wait(150);
-  assert.equal((await lefts()).length, 0);
-  await cmd('resetGuides'); await wait(150);
-  assert.deepEqual(await lefts(), [2, 4, 6, 8, 10, 12]);
+  await cmd('guides'); await wait(150);
+  assert.equal((await lefts()).length, 6);
   await cmd('ruler'); await wait(150);
   assert.equal(await page.$('.ruler'), null); assert.equal((await lefts()).length, 6);
-  await cmd('ruler'); await cmd('indent', 4); await wait(150);
-  assert.ok(await page.$('.ruler'));
+  await cmd('ruler'); await cmd('clearGuides'); await drag(0, 6); await drag(0, 40);
+  assert.deepEqual(await lefts(), [6, 40]);
+  // Menus open above the ruler and the find bar.
+  await cmd('find'); await page.evaluate(() => document.querySelector('[data-menu="view"]').click());
+  assert.equal(await page.evaluate(() => { const r = document.querySelector('.ruler').getBoundingClientRect(); const el = document.elementFromPoint(r.left + 120, r.top + 8); return !!el.closest('.menu'); }), true);
+  await shot('7-ruler-guides');
+  await page.keyboard.press('Escape'); await page.keyboard.press('Escape');
 });
 await step('dark theme, and the session survives a reload', async () => {
   await cmd('theme', 'dark');

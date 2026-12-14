@@ -54,7 +54,7 @@ const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
 /* ---------- state ---------- */
 const S = {
   tabs: [], active: null, seq: 1, sessionOk: true, results: null,
-  set: Object.assign({ theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light', wrap: false, whitespace: false, fontSize: 15, hints: true, version: '1.2', side: true, bottom: true, bottomTab: 'problems', sideW: 260, bottomH: 180, ruler: true, showGuides: true, guides: null }, store.get(SETTINGS) || {})
+  set: Object.assign({ theme: matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light', wrap: false, whitespace: false, fontSize: 15, hints: true, version: '1.2', side: true, bottom: true, bottomTab: 'problems', sideW: 260, bottomH: 180, ruler: true, showGuides: true, guides: [] }, store.get(SETTINGS) || {})
 };
 let view = null;
 let findUI = null;
@@ -157,16 +157,16 @@ const scalarColours = ViewPlugin.fromClass(class {
 }, { decorations: (v) => v.decorations });
 
 /* ---------- ruler and vertical guides ----------
-   A guide sits at a column: the left edge of the character after that many characters. Until the guides are changed by hand
-   (S.set.guides is null) they follow the tab's indent size: one at each of the first six indent stops. */
+   A guide sits at a column: the left edge of the character after that many characters. There are none to start with.
+   New guides are dragged out of the handle at column 0 of the ruler; a guide dragged back to column 0, or off the ruler, goes back there. */
 const MAX_GUIDES = 6, MAX_COL = 400;
-const guideCols = () => S.set.guides || [1, 2, 3, 4, 5, 6].map((n) => n * (S.active ? S.active.indent : 2));
+const guideCols = () => S.set.guides || [];
 function geometry(v) {
   const line = v.contentDOM.querySelector('.cm-line');
   return { cw: v.defaultCharacterWidth, textLeft: v.contentDOM.getBoundingClientRect().left + (line ? parseFloat(getComputedStyle(line).paddingLeft) || 0 : 0) };
 }
 const guideLayer = layer({ above: false, class: 'ys-guides', update: () => true, markers(v) {
-  if (!S.set.showGuides) return [];
+  if (!S.set.showGuides || !guideCols().length) return [];
   const g = geometry(v), sc = v.scrollDOM.getBoundingClientRect();
   const top = v.contentDOM.getBoundingClientRect().top - (sc.top - v.scrollDOM.scrollTop);
   return guideCols().map((c) => new RectangleMarker('ys-guide', g.textLeft + c * g.cw - (sc.left - v.scrollDOM.scrollLeft), top, 1, Math.max(v.contentHeight, v.scrollDOM.clientHeight)));
@@ -176,8 +176,8 @@ function redrawGuides() { if (!view) return; view.dispatch({}); if (rulerUI) rul
 function createRuler(v) {
   const track = h('div', { class: 'rtrack' }), cover = h('div', { class: 'rcover' }), nums = h('div', {}), marks = h('div', {});
   track.append(nums, marks);
-  const dom = h('div', { class: 'ruler', title: 'Ruler: click to add a guide, drag a guide to move it, double-click or drag it away to remove it' }, track, cover);
-  let cwDrawn = 0, lastDown = { col: -1, at: 0 };
+  const dom = h('div', { class: 'ruler' }, track, cover);
+  let cwDrawn = 0, lastDown = { col: -1, at: 0 }, dragging = -1;
   const sync = () => v.requestMeasure({ key: dom,
     read: () => ({ ...geometry(v), left: dom.getBoundingClientRect().left, gutter: (v.scrollDOM.querySelector('.cm-gutters') || {}).offsetWidth || 0 }),
     write: (g) => {
@@ -185,36 +185,39 @@ function createRuler(v) {
       track.style.setProperty('--cw', g.cw + 'px');
       cover.style.width = g.gutter + 'px';
       if (cwDrawn !== g.cw) { cwDrawn = g.cw; nums.replaceChildren(...Array.from({ length: MAX_COL / 10 }, (_, i) => h('span', { class: 'rnum', style: 'left:' + (i + 1) * 10 * g.cw + 'px' }, String((i + 1) * 10)))); }
-      marks.replaceChildren(...(S.set.showGuides ? guideCols() : []).map((c, i) => h('div', { class: 'rguide', 'data-i': i, style: 'left:' + c * g.cw + 'px', title: 'Guide at column ' + c })));
+      const cols = S.set.showGuides ? guideCols() : [], full = guideCols().length >= MAX_GUIDES;
+      marks.replaceChildren(
+        h('div', { class: 'rdock' + (full ? ' full' : ''), style: 'left:0', title: full ? 'All ' + MAX_GUIDES + ' guides are in use; drag one back here to free it' : 'Drag out to add a vertical guide (' + guideCols().length + ' of ' + MAX_GUIDES + ' in use)' }),
+        ...cols.map((c, i) => h('div', { class: 'rguide' + (c === dragging ? ' drag' : ''), 'data-i': i, style: 'left:' + c * g.cw + 'px', title: 'Guide at column ' + c + ': drag to move; drag back to column 0 or off the ruler, or double-click, to remove' })));
     } });
   dom.addEventListener('pointerdown', (e) => {
-    if (e.button) return;
-    const g = geometry(v), box = dom.getBoundingClientRect();
-    const colAt = (x) => Math.max(1, Math.min(MAX_COL, Math.round((x - g.textLeft) / g.cw)));
-    const cols = guideCols().slice(), hit = e.target.closest('.rguide');
-    let i = hit ? +hit.dataset.i : -1, off = false, moved = false;
-    if (hit) {
-      // A second press on the same guide within a moment is a double-click: remove it. (The pointer is captured, so no dblclick event names the guide.)
-      const now = Date.now(), twice = lastDown.col === cols[i] && now - lastDown.at < 450;
-      lastDown = { col: cols[i], at: now };
-      if (twice) { lastDown.col = -1; e.preventDefault(); G.remove(cols[i]); return; }
-    }
-    if (i < 0) {
-      if (!S.set.showGuides) { S.set.showGuides = true; }
-      if (cols.length >= MAX_GUIDES) { toast('Six guides is the most; remove one first'); return; }
-      const c = colAt(e.clientX);
-      if (cols.includes(c)) return;
-      cols.push(c); i = cols.length - 1; moved = true;
-      S.set.guides = cols; redrawGuides();
-    }
+    const hit = e.target.closest('.rguide'), dock = e.target.closest('.rdock');
+    if (e.button || (!hit && !dock)) return;
     e.preventDefault();
-    dom.setPointerCapture(e.pointerId);
-    const move = (ev) => { const c = colAt(ev.clientX); if (c !== cols[i]) moved = true; cols[i] = c; off = Math.abs(ev.clientY - (box.top + box.height / 2)) > 40; dom.classList.toggle('removing', off); if (moved) { S.set.guides = cols; redrawGuides(); } };
+    const g = geometry(v), box = dom.getBoundingClientRect();
+    const colAt = (x) => Math.max(0, Math.min(MAX_COL, Math.round((x - g.textLeft) / g.cw)));
+    const rest = guideCols().slice();   // the guides that are not being dragged
+    let col = 0, moved = false;
+    if (hit) {
+      col = rest.splice(+hit.dataset.i, 1)[0];
+      // A second press on the same guide within a moment is a double-click: remove it. (The pointer is captured, so no dblclick event names the guide.)
+      const now = Date.now(), twice = lastDown.col === col && now - lastDown.at < 450;
+      lastDown = { col, at: now };
+      if (twice) { lastDown.col = -1; G.remove(col); return; }
+    } else if (rest.length >= MAX_GUIDES) { toast('Six guides is the most; drag one back to column 0 first'); return; }
+    const start = col;
+    const show = (c) => { dragging = c; S.set.guides = [...new Set(c > 0 ? [...rest, c] : rest)].sort((a, b) => a - b); S.set.showGuides = true; redrawGuides(); };
+    dom.setPointerCapture(e.pointerId); dom.classList.add('dragging');
+    const move = (ev) => {
+      // Column 0, or well above or below the ruler, means "put it back".
+      const c = Math.abs(ev.clientY - (box.top + box.height / 2)) > 40 ? 0 : colAt(ev.clientX);
+      if (c === col) return;
+      col = c; moved = true; show(c);
+    };
     const up = () => {
       dom.removeEventListener('pointermove', move); dom.removeEventListener('pointerup', up); dom.removeEventListener('pointercancel', up);
-      dom.classList.remove('removing');
-      if (off) { cols.splice(i, 1); moved = true; }
-      if (moved) { S.set.guides = [...new Set(cols)].sort((a, b) => a - b); saveSettings(); redrawGuides(); }
+      dom.classList.remove('dragging'); dragging = -1;
+      if (moved) { show(col); dragging = -1; saveSettings(); redrawGuides(); if (col !== start && col > 0) lastDown.col = -1; }
     };
     dom.addEventListener('pointermove', move); dom.addEventListener('pointerup', up); dom.addEventListener('pointercancel', up);
   });
@@ -223,7 +226,7 @@ function createRuler(v) {
   return ui;
 }
 const G = {
-  set(cols) { S.set.guides = cols && [...new Set(cols)].sort((a, b) => a - b); S.set.showGuides = true; saveSettings(); redrawGuides(); },
+  set(cols) { S.set.guides = [...new Set(cols)].filter((c) => c >= 1 && c <= MAX_COL).sort((a, b) => a - b).slice(0, MAX_GUIDES); S.set.showGuides = true; saveSettings(); redrawGuides(); },
   add(col) {
     const cols = guideCols().slice();
     if (cols.includes(col)) { toast('There is already a guide at column ' + col); return; }
@@ -821,7 +824,7 @@ const C = {
   guides() { S.set.showGuides = !S.set.showGuides; saveSettings(); redrawGuides(); },
   addGuide() { const s = view.state, head = s.selection.main.head; const col = head - s.doc.lineAt(head).from; if (col < 1) toast('Put the cursor at the column for the guide first (not the start of a line)'); else G.add(col); },
   removeGuide() { const s = view.state, head = s.selection.main.head; const col = head - s.doc.lineAt(head).from; if (guideCols().includes(col)) G.remove(col); else toast('No guide at the cursor column; double-click a guide on the ruler to remove it'); },
-  resetGuides() { G.set(null); toast('Guides follow the indent size again'); },
+  indentGuides() { G.set([1, 2, 3, 4, 5, 6].map((n) => n * S.active.indent)); },
   clearGuides() { G.set([]); },
   foldAll() { foldAll(view); }, unfoldAll() { unfoldAll(view); },
   zoom(d) { S.set.fontSize = d ? Math.max(9, Math.min(32, S.set.fontSize + d)) : 15; applySettings(); },
@@ -850,7 +853,7 @@ const C = {
   clearSchema() { S.active.schema = null; queueSession(); relint(); },
   hints() { S.set.hints = !S.set.hints; saveSettings(); relint(); },
   version(v) { S.set.version = v; saveSettings(); relint(); },
-  indent(n) { S.active.indent = n; applySettings(); redrawGuides(); queueSession(); },
+  indent(n) { S.active.indent = n; applySettings(); queueSession(); },
   async copyPath() {
     const a = S.active.analysis, at = a && a.doc === view.state.doc ? pathAt(a.docs, view.state.selection.main.head) : null;
     const p = at ? formatPath(at.path) : '';
@@ -887,7 +890,7 @@ const MENUS = [
     m('Outline', C.toggleSide, null, 'tree-structure', { checked: () => S.set.side }), m('Problems and results', C.toggleBottom, null, 'rows', { checked: () => S.set.bottom }), '-',
     m('Ruler', C.ruler, null, 'ruler', { checked: () => S.set.ruler }), m('Vertical guides', C.guides, null, null, { checked: () => S.set.showGuides }),
     m('Add guide at cursor column', C.addGuide, null, null, { disabled: () => guideCols().length >= MAX_GUIDES }), m('Remove guide at cursor column', C.removeGuide),
-    m('Reset guides to indent spacing', C.resetGuides, null, null, { disabled: () => !S.set.guides }), m('Remove all guides', C.clearGuides, null, null, { disabled: () => !guideCols().length }), '-',
+    m('Place guides at the indent stops', C.indentGuides), m('Remove all guides', C.clearGuides, null, null, { disabled: () => !guideCols().length }), '-',
     m('Fold all', C.foldAll, null, 'arrows-in-line-vertical'), m('Unfold all', C.unfoldAll, null, 'arrows-out-line-vertical'), ...[1, 2, 3, 4].map((n) => m('Fold to level ' + n, () => foldLevel(n))), '-',
     m('Zoom in', () => C.zoom(1), 'Alt+='), m('Zoom out', () => C.zoom(-1), 'Alt+-'), m('Reset zoom', () => C.zoom(0), 'Alt+0'), '-',
     m('Light theme', () => C.theme('light'), null, 'sun', { checked: () => S.set.theme === 'light' }), m('Dark theme', () => C.theme('dark'), null, 'moon', { checked: () => S.set.theme === 'dark' })]],

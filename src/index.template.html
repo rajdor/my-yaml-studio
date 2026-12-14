@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en" data-app-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="generator" content="YAML Studio {{VERSION}}">
+<title>YAML Studio</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232563eb'/%3E%3Cpath d='M9 8l7 9v7M23 8l-7 9' fill='none' stroke='%23fff' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style>
+@font-face { font-family: "Ubuntu Mono"; font-weight: 400; font-style: normal; src: url(data:font/ttf;base64,{{FONT_REGULAR}}) format("truetype"); }
+@font-face { font-family: "Ubuntu Mono"; font-weight: 700; font-style: normal; src: url(data:font/ttf;base64,{{FONT_BOLD}}) format("truetype"); }
+{{CSS}}
+</style>
+</head>
+<body>
+<div id="app">
+  <header id="menubar">
+    <div class="brand"><span class="logo">Y</span>YAML Studio</div>
+    <nav id="menus"></nav>
+  </header>
+  <div id="toolbar" role="toolbar" aria-label="Tools"></div>
+  <div id="tabs" role="tablist"></div>
+  <div id="main">
+    <aside id="side">
+      <div class="phead"><span class="ptitle">Outline</span><input id="outline-filter" type="search" placeholder="Filter" spellcheck="false" aria-label="Filter the outline"></div>
+      <div id="outline"></div>
+    </aside>
+    <div id="split-side" class="split v"></div>
+    <div id="center">
+      <div id="editor"></div>
+      <div id="split-bottom" class="split h"></div>
+      <section id="bottom">
+        <div class="phead">
+          <button class="btab" data-btab="problems">Problems <span id="count-problems" class="pill">0</span></button>
+          <button class="btab" data-btab="results">Find results <span id="count-results" class="pill">0</span></button>
+          <span class="grow"></span>
+          <button id="bottom-close" class="ibtn" title="Hide panel"></button>
+        </div>
+        <div id="problems" class="list"></div>
+        <div id="results" class="list"></div>
+      </section>
+    </div>
+  </div>
+  <footer id="status"></footer>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script>window.YS_ICONS = {{ICONS}};</script>
+<script>{{JS}}</script>
+</body>
+</html>
